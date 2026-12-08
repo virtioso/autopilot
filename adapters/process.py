@@ -123,7 +123,32 @@ class ProcessBiStream:
 # Process cleanup helper
 # ---------------------------------------------------------------------------
 
-def make_process_cleanup(proc: asyncio.subprocess.Process, name: str) -> callable:
+def _stdout_fd(proc: asyncio.subprocess.Process) -> int | None:
+    """The read end of the process's stdout pipe, or None when asyncio does not expose it."""
+    try:
+        return proc._transport.get_pipe_transport(1).get_extra_info("pipe").fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _proc_state(pid: int) -> tuple[str | None, str | None]:
+    """(state letter, kernel wait channel) from /proc, None for what cannot be read."""
+    state = wchan = None
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            st = fh.read()
+        state = st[st.rindex(b")") + 2:][:1].decode()
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(f"/proc/{pid}/wchan") as fh:
+            wchan = fh.read().strip() or None
+    except OSError:
+        pass
+    return state, wchan
+
+
+def make_process_cleanup(proc: asyncio.subprocess.Process, name: str, tee=None) -> callable:
     """
     Return a synchronous cleanup function that terminates the process.
 
@@ -138,7 +163,49 @@ def make_process_cleanup(proc: asyncio.subprocess.Process, name: str) -> callabl
     SIGKILL caveat: documented in the plan (W10). If the process ignores
     SIGTERM and the 3s timeout elapses, SIGKILL is sent. If Autopilot itself
     receives SIGKILL, this cleanup does not run — manual recovery needed.
+
+    THE PIPE IS DRAINED HERE TOO. The pump is a task on the loop this cleanup
+    blocks, so nothing read stdout during the grace: a chatty process filled the
+    64 KiB pipe, and one whose SIGTERM handler only sets a flag (so its write
+    restarts) stayed blocked in write() and was SIGKILLed with its last output
+    lost. Cleanup reads the pipe into the same tee until EOF.
+    The sigterm event carries the process's state and wait channel, read before
+    the signal, so a SIGKILL says what the process was blocked in.
     """
+    fd = _stdout_fd(proc)
+
+    def _drain(until_eof_s: float = 0.0) -> None:
+        """Read what the pipe holds into the tee; with until_eof_s, keep reading until the
+        writer closes it or that many seconds pass (a child may hold the pipe open)."""
+        if fd is None:
+            return
+        import select, time
+        # bytes the transport already took from the pipe but the pump has not consumed
+        buf = getattr(proc.stdout, "_buffer", None)
+        if buf:
+            _tee(bytes(buf)); buf.clear()
+        end = time.monotonic() + until_eof_s
+        while True:
+            left = end - time.monotonic()
+            r, _, _ = select.select([fd], [], [], max(left, 0))
+            if not r:
+                return                    # empty now, and no time left to wait for EOF
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                return
+            if not chunk:
+                return                    # EOF: the writer closed it
+            _tee(chunk)
+
+    def _tee(chunk: bytes) -> None:
+        if tee is not None:
+            try:
+                tee.write(chunk); tee.flush()
+            except (OSError, ValueError):
+                pass                  # a closed tee must not stop the drain
     def _has_exited() -> bool:
         """Is the process gone, whether or not the event loop noticed?
 
@@ -169,10 +236,14 @@ def make_process_cleanup(proc: asyncio.subprocess.Process, name: str) -> callabl
     def cleanup() -> None:
         if _has_exited():
             return  # already exited
+        if fd is None:
+            # stated, not skipped: without the fd a chatty process can block at teardown
+            log.warning("process.drain_unavailable", name=name, pid=proc.pid)
+        state, wchan = _proc_state(proc.pid)
         try:
             # Kill the whole process group so child processes are also killed.
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            log.debug("process.sigterm", name=name, pid=proc.pid)
+            log.debug("process.sigterm", name=name, pid=proc.pid, state=state, wchan=wchan)
         except ProcessLookupError:
             return  # already gone
         except Exception as exc:
@@ -182,17 +253,23 @@ def make_process_cleanup(proc: asyncio.subprocess.Process, name: str) -> callabl
         import time
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
+            _drain()
             if _has_exited():
+                # what it wrote on its way out is still in the pipe: read to EOF,
+                # bounded because a child holding the pipe open keeps it from closing
+                _drain(until_eof_s=1.0)
                 log.debug("process.exited_cleanly", name=name)
                 return
             time.sleep(0.02)
 
         # Still running — escalate to SIGKILL.
+        state, wchan = _proc_state(proc.pid)
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            log.warning("process.sigkill", name=name, pid=proc.pid)
+            log.warning("process.sigkill", name=name, pid=proc.pid, state=state, wchan=wchan)
         except Exception:
             pass
+        _drain()
 
     return cleanup
 
@@ -295,7 +372,7 @@ class SpawnProcessOracle:
         # If readiness times out, ctx.cleanup() will kill the process.
         ctx.register_cleanup(
             self._stream_name,
-            make_process_cleanup(proc, self._stream_name),
+            make_process_cleanup(proc, self._stream_name, tee=tee),
         )
 
         ctx.streams[self._stream_name] = stream
