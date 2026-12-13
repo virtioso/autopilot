@@ -12,3 +12,4 @@ target_ip: 192.168.1.100
 # rootfs_path: /path/to/your/rootfs.ext4
 # local_kernel_path: /path/to/your/Image
 # kernel_release: 5.15.0-custom
+# virtioso_mux_path: /path/to/virtioso-mux/host/virtioso-mux
